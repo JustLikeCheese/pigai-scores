@@ -33,6 +33,7 @@ HEADERS = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
 _salt = secrets.token_bytes(32)
 _lock = threading.Lock()
 _recent = {}
+_inflight = set()
 
 
 def allow_login(username):
@@ -52,18 +53,38 @@ def encode(event):
     return (json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n").encode()
 
 
-def stream(username, password, name):
+def normalize_phone(value):
+    phone = re.sub(r"[ \-]", "", value.strip())
+    matched = re.fullmatch(r"(?:(?:\+|00)?86)?(1[3-9][0-9]{9})", phone)
+    return matched[1] if matched else None
+
+
+def stream(username, password, suffix):
+    reserved = None
     try:
+        # 只在确定提交资格时加锁，网络查询不阻塞其他人的提交。
+        with _lock:
+            member, name = score_board.identify(username, suffix)
+            if name is None:
+                raise QueryError("suffix")
+            if member in _inflight:
+                raise QueryError("busy")
+            _inflight.add(member)
+            reserved = member
+        if not allow_login(username):
+            raise QueryError("rate")
         with login(username, password) as read:
-            del password
+            del username, password
             yield encode({"type": "login"})
             records = {}
             for event in history_events(read):
                 for record in event.get("records", []):
                     records[record["date"]] = record
                 yield encode(event)
-        score_board.update(username, name, list(records.values()))
+        score_board.submit(member, name, list(records.values()))
         yield encode({"type": "done"})
+    except score_board.AlreadySubmitted:
+        yield encode({"type": "error", "code": "duplicate"})
     except sqlite3.Error:
         yield encode({"type": "error", "code": "board"})
     except QueryError as exc:
@@ -73,6 +94,10 @@ def stream(username, password, name):
     except Exception:
         # 不能把含有上游页面或请求数据的异常写入日志。
         yield encode({"type": "error", "code": "internal"})
+    finally:
+        if reserved is not None:
+            with _lock:
+                _inflight.discard(reserved)
 
 
 def application(environ, start_response):
@@ -110,17 +135,14 @@ def application(environ, start_response):
         username, password = body["username"], body["password"]
         if not all(isinstance(v, str) and v.isprintable() and v.strip() for v in (username, password)):
             return reject("400 Bad Request", "format")
-        username = username.strip()
-        if len(username) > 128 or len(password) > 256:
+        username = normalize_phone(username)
+        if username is None or len(password) > 256:
             return reject("400 Bad Request", "format")
-        name = body.get("name", "")
-        if (not isinstance(name, str) or not name.strip() or not re.fullmatch(r"[\u3400-\u9fffA-Za-z· ]{1,24}", name)
-                or any(s.casefold() in name.casefold() for s in (username, password) if len(s) >= 3)):
-            return reject("400 Bad Request", "name")
+        suffix = body.get("suffix")
+        if not isinstance(suffix, str) or not re.fullmatch("[0-9]{2}", suffix):
+            return reject("400 Bad Request", "suffix")
     except (ValueError, TypeError, KeyError, RecursionError):
         return reject("400 Bad Request", "format")
-    if not allow_login(username):
-        return reject("429 Too Many Requests", "rate")
     start_response("200 OK", HEADERS + [("Content-Type", "application/x-ndjson; charset=utf-8"),
                                        ("X-Accel-Buffering", "no")])
-    return stream(username, password, name.strip())
+    return stream(username, password, suffix)

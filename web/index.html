@@ -35,8 +35,8 @@
         </div>
       </div>
       <form id="form" class="query" autocomplete="off">
-        <input id="name" required maxlength="24" aria-label="姓名（必填）" autocomplete="off" placeholder="姓名（必填）" pattern=".*\S.*" title="请输入姓名">
-        <input id="account" required maxlength="128" autocapitalize="off" spellcheck="false" autocomplete="off" aria-label="批改网账号" placeholder="批改网账号">
+        <input id="suffix" required inputmode="numeric" minlength="2" maxlength="2" pattern="[0-9]{2}" autocomplete="off" aria-label="学号后两位" placeholder="学号后两位" title="请输入学号末尾的两位数字">
+        <input id="account" required type="tel" maxlength="24" spellcheck="false" autocomplete="off" aria-label="批改网手机号" placeholder="批改网手机号">
         <div class="password">
           <input id="password" type="password" required maxlength="256" autocomplete="off" aria-label="批改网密码" placeholder="批改网密码">
           <button type="button" id="reveal" aria-label="显示密码" aria-pressed="false">

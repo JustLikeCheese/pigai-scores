@@ -39,8 +39,11 @@ def more(path):
     return f'<a href="{path}&amp;pageno=2">下一页</a>'
 
 
+AUTH = {"username": "13000000000", "password": " p ", "suffix": "03"}
+
+
 def query(body=None, **overrides):
-    data = json.dumps(body if body is not None else {"username": "user", "password": " p ", "name": "同学"}).encode()
+    data = json.dumps(body if body is not None else AUTH).encode()
     env = {"PATH_INFO": "/api/scores", "REQUEST_METHOD": "POST", "HTTP_ORIGIN": api.ORIGIN,
            "CONTENT_TYPE": "application/json", "CONTENT_LENGTH": str(len(data)), "wsgi.input": io.BytesIO(data)}
     status = []
@@ -54,6 +57,7 @@ class HistoryTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.enterContext(patch.object(score_board, "DATABASE", os.path.join(tmp.name, "test.db")))
+        score_board.import_class([("1003", "同学甲"), ("1004", "同学乙")])
 
     @patch("scores.time.sleep")
     def test_full_history_and_privacy(self, _sleep):
@@ -70,7 +74,7 @@ class HistoryTest(unittest.TestCase):
         }
         with patch("score_service.login", return_value=nullcontext(pages.pop)) as login:
             (status, headers), output = query()
-        login.assert_called_once_with("user", " p ")
+        login.assert_called_once_with(AUTH["username"], " p ")
         self.assertEqual(status, "200 OK")
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertFalse(pages)
@@ -78,7 +82,36 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual([r for e in output for r in e.get("records", [])],
                          [{"date": day, "score": 96.5}, {"date": old, "score": 0}])
         self.assertNotIn("PRIVATE", str(output))
-        self.assertNotIn("user", str(output))
+        self.assertNotIn(AUTH["username"], str(output))
+        self.assertNotIn("同学甲", str(output))
+
+    def test_visible_versions_and_truncation(self):
+        html = ('<table><tr><td class="v_no">3</td><td class="v_cj">72</td></tr>'
+                '<tr><td class="v_no">1</td><td class="v_cj">98.5</td></tr></table></html>')
+        essay = ("2026-12-01", "72", 3, "history")
+        self.assertEqual(scores.best_score(lambda _: html, essay), 98.5)
+        for bad in (html[:html.index("</table>")], html.replace('class="v_cj"', '', 1),
+                    html.replace("</table>", "</table>下一页"), "<table></table></html>"):
+            with self.assertRaises(scores.QueryError):
+                scores.best_score(lambda _: bad, essay)
+
+    @patch("scores.time.sleep")
+    def test_read_retry_without_repeating_login(self, _sleep):
+        with patch("scores.requests.Session") as factory:
+            session = factory.return_value.__enter__.return_value
+            session.request.side_effect = scores.requests.Timeout()
+            with self.assertRaises(scores.requests.Timeout):
+                with scores.login("test", "demo"):
+                    self.fail()
+            self.assertEqual(session.request.call_count, 1)
+            session.request.reset_mock()
+            session.cookies = [scores.requests.cookies.create_cookie("_JUKU_USER", "test")]
+            ok = scores.requests.Response()
+            ok.status_code, ok._content, ok._content_consumed = 200, b"ok", True
+            session.request.side_effect = [ok, scores.requests.Timeout(), ok]
+            with scores.login("test", "demo") as read:
+                self.assertEqual(read(scores.COMPLETED), "ok")
+            self.assertEqual([c.args[0] for c in session.request.call_args_list], ["POST", "GET", "GET"])
 
     def test_empty_and_ungraded(self):
         self.assertEqual(list(scores.history_events(lambda _: essays())), [])
@@ -116,12 +149,45 @@ class HistoryTest(unittest.TestCase):
             self.assertTrue(query(**kw)[0][0].startswith("4"))
         login.assert_not_called()
 
+    @patch("score_service.login")
+    def test_suffix_and_phone(self, login):
+        for suffix in (3, "3", "003", " 3", "０３", "ab", None):
+            self.assertEqual(query(dict(AUTH, suffix=suffix))[1][0]["code"], "suffix")
+        for phone in ("user", "bad123", "12345678", "130000000000"):
+            self.assertEqual(query(dict(AUTH, username=phone))[1][0]["code"], "format")
+        self.assertEqual(query(dict(AUTH, suffix="99"))[1][0]["code"], "suffix")
+        login.assert_not_called()
+        for prefix in ("", "+86", "86", "0086"):
+            self.assertEqual(api.normalize_phone(prefix + AUTH["username"]), AUTH["username"])
+
+    def test_no_replacement_or_double_submit(self):
+        with self.assertRaises(ValueError):
+            score_board.import_class([("2003", "同学丙"), ("1003", "同学甲")])
+        with self.assertRaises(ValueError):
+            score_board.import_class([("1003", "其他")])
+        with patch("score_service.login", return_value=nullcontext(None)) as login, \
+                patch("score_service.history_events", return_value=[]):
+            first = api.stream(AUTH["username"], AUTH["password"], "03")
+            self.assertEqual(json.loads(next(first))["type"], "login")
+            self.assertEqual(query()[1][0]["code"], "busy")
+            first.close()
+            self.assertEqual(query()[1][-1]["type"], "done")
+            self.assertFalse(score_board.roster())
+            member, name = score_board.identify(AUTH["username"], "03")
+            data = [{"date": "2026-11-13", "score": 87}]
+            score_board.submit(member, name, data)
+            with self.assertRaises(score_board.AlreadySubmitted):
+                score_board.submit(member, "同学乙", data)
+            self.assertEqual(query()[1], [{"type": "error", "code": "duplicate"}])
+            self.assertEqual(login.call_count, 2)
+            self.assertEqual(score_board.roster()[0]["name"], "同学甲")
+
     def test_throttle(self):
         with patch("score_service.time.monotonic", side_effect=[1, 2, 3, 4, 62]):
             self.assertEqual([api.allow_login("u") for _ in range(5)], [True, True, True, False, True])
 
-    def test_admin_only_and_successful_updates(self):
-        auth = {"username": "account-87", "password": "test-pw", "name": "同学甲"}
+    def test_admin_only_and_first_submission(self):
+        auth = AUTH
         events = [{"type": "records", "records": [{"date": "2026-12-01", "score": 82, "attempts": 3}]}]
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CREDENTIALS_DIRECTORY=folder), \
                 patch("score_service.login", side_effect=lambda *args: nullcontext(None)), \
@@ -132,7 +198,8 @@ class HistoryTest(unittest.TestCase):
             with open(os.path.join(folder, "admin_token"), "w") as f:
                 f.write(key)
             self.assertEqual(query(auth)[1][-1]["type"], "done")
-            self.assertEqual(query(dict(auth, name="同学乙"))[1][-1]["type"], "done")
+            self.assertEqual(query(dict(auth, suffix="04", username="+86 130-0000-0000"))[1],
+                             [{"type": "error", "code": "duplicate"}])
             self.assertEqual(query(**get)[0][0], "403 Forbidden")
             self.assertEqual(query(**get, HTTP_AUTHORIZATION="Bearer wrong")[0][0], "403 Forbidden")
             get["HTTP_AUTHORIZATION"] = "Bearer " + key
@@ -140,11 +207,11 @@ class HistoryTest(unittest.TestCase):
             students = result[0]["students"]
             self.assertEqual(len(students), 1)
             self.assertEqual(set(students[0]), {"name", "updated", "records"})
-            self.assertEqual(students[0]["name"], "同学乙")
+            self.assertEqual(students[0]["name"], "同学甲")
             self.assertEqual(students[0]["records"], [{"date": "2026-12-01", "score": 82}])
             self.assertEqual(query(**get, HTTP_IF_NONE_MATCH=headers["ETag"])[0][0], "304 Not Modified")
             with patch("score_service.history_events", side_effect=scores.QueryError("layout")):
-                self.assertEqual(query(auth)[1][-1]["type"], "error")
+                self.assertEqual(query(dict(auth, username="13000000001"))[1][-1]["code"], "layout")
             self.assertEqual(score_board.roster(), students)
 
 

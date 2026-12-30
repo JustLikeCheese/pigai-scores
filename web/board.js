@@ -2,6 +2,7 @@
 
 // 管理员短码放在 URL 片段中，只通过请求头发给本站的班级接口。
 (() => {
+  window.addEventListener("hashchange", () => location.reload());
   const token = location.hash.slice(1);
   if (!/^[a-zA-Z0-9_-]{16}$/.test(token)) return;
   $("personal").hidden = true;
@@ -59,7 +60,7 @@
     $("count").textContent = students.length + " 人";
     $("preview").disabled = $("export").disabled = !current.dates.length;
     $("board-note").textContent = students.length
-      ? "按同学最近一次提交的记录统计。左右滑动查看各日分数，横线表示无记录。"
+      ? "按首次成功提交的记录统计。左右滑动查看各日分数，横线表示无记录。"
       : "暂时没有打卡成绩。";
     matrix($("matrix"), current, true);
   }
@@ -108,7 +109,6 @@
   $("viewer").onclose = () => { preview = null; $("sheet").replaceChildren(); };
   $("export").onclick = () => downloadScores(current);
   $("save-preview").onclick = () => downloadScores(preview);
-  window.addEventListener("hashchange", () => location.reload());
   document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshBoard(); });
   setInterval(() => { if (!document.hidden) refreshBoard(); }, 10000);
   refreshBoard();

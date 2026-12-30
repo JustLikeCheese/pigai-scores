@@ -2,10 +2,12 @@
 
 const $ = id => document.getElementById(id);
 const messages = {
-  name: "请输入姓名，不要包含账号、密码或数字。",
+  suffix: "请核对学号后两位。",
+  duplicate: "该手机号已提交",
+  busy: "该手机号正在提交中。",
   board: "成绩汇总暂时不可用，请稍后重新提交。",
   login: "批改网登录失败，请核对账号和密码，或先到官网完成登录验证。",
-  format: "请填写有效的批改网账号和密码。",
+  format: "请填写有效的批改网手机号和密码。",
   rate: "查询过于频繁，请一分钟后再试。",
   layout: "无法完整识别批改网记录，暂时无法确认所有成绩。",
   network: "连接批改网失败，请稍后重试。",
@@ -37,9 +39,6 @@ function setBusy(busy) {
 function clearResults() {
   records = [];
   month = "";
-  $("title").textContent = "每日打卡成绩";
-  $("status").textContent = "";
-  $("title").textContent = "每日打卡成绩";
   $("status").textContent = "";
   renderCalendar();
 }
@@ -58,11 +57,7 @@ function renderCalendar() {
   const display = month || currentMonth();
   const [year, n] = display.split("-").map(Number);
   $("month").textContent = monthFormat(display);
-  const byDate = new Map();
-  for (const record of records) {
-    const old = byDate.get(record.date);
-    if (!old || (record.score ?? -1) > (old.score ?? -1)) byDate.set(record.date, record);
-  }
+  const byDate = new Map(records.map(r => [r.date, r]));
   const offset = (new Date(year, n - 1, 1).getDay() + 6) % 7;
   const length = new Date(year, n, 0).getDate();
   const grid = document.createDocumentFragment();
@@ -102,7 +97,12 @@ function progress(event) {
       break;
     case "records":
       if (event.records.length) {
-        records = [...new Map([...records, ...event.records].map(r => [r.date, r])).values()];
+        const byDate = new Map(records.map(r => [r.date, r]));
+        for (const record of event.records) {
+          const old = byDate.get(record.date);
+          if (!old || (record.score ?? -1) > (old.score ?? -1)) byDate.set(record.date, record);
+        }
+        records = [...byDate.values()];
         records.sort((a, b) => b.date.localeCompare(a.date));
         month ||= records[0].date.slice(0, 7);
         renderCalendar();
@@ -128,7 +128,7 @@ async function query(signal) {
     method: "POST", credentials: "omit", cache: "no-store", redirect: "error", signal,
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({username: $("account").value.trim(), password: $("password").value,
-      name: $("name").value.trim()}),
+      suffix: $("suffix").value}),
   });
   $("account").value = $("password").value = "";
   togglePassword(false);
@@ -157,8 +157,6 @@ $("form").addEventListener("submit", async event => {
   const controller = new AbortController();
   active = controller;
   clearResults();
-  const name = $("name").value.trim();
-  if (name) $("title").textContent = name + "的每日打卡成绩";
   $("reset").hidden = false;
   setBusy(true);
   $("status").textContent = "正在向批改网查询…";
@@ -173,9 +171,11 @@ $("form").addEventListener("submit", async event => {
     const message = messages[e.message] || messages.network;
     $("status").textContent = message + (records.length && e.message !== "board" ? " 以下仅为部分记录。" : "");
     $("status").className = "error";
-    if (!records.length) {
-      $("title").textContent = "每日打卡成绩";
-      $("account").focus();
+    if (e.message === "duplicate") {
+      $("form").reset();
+      $("reset").hidden = true;
+    } else if (!records.length) {
+      $(e.message === "suffix" ? "suffix" : "account").focus();
     }
   } finally {
     if (active === controller) active = null;
@@ -183,7 +183,7 @@ $("form").addEventListener("submit", async event => {
 });
 
 $("reveal").onclick = () => togglePassword($("password").type === "password");
-$("reset").onclick = () => { reset(); $("account").focus(); };
+$("reset").onclick = () => { reset(); $("suffix").focus(); };
 $("prev").onclick = () => shiftMonth(-1);
 $("next").onclick = () => shiftMonth(1);
 window.addEventListener("pagehide", reset);

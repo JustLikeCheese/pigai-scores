@@ -35,15 +35,33 @@ def login(username, password):
         session.headers.update({"User-Agent": "pigai-check/1.0", "Referer": ENTRY})
         deadline = time.monotonic() + 100
 
+        def request(path, data):
+            # 历史版本多的作文可能超过千条，生成整个页面会比列表慢。
+            timeout = 45 if "&a=history&" in path else 15
+            for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QueryError("timeout")
+                retry = data is None and attempt == 0
+                try:
+                    response = session.request("POST" if data is not None else "GET", BASE + path,
+                                               data=data, allow_redirects=False,
+                                               timeout=(min(4, remaining), min(timeout, remaining)))
+                except (requests.Timeout, requests.ConnectionError):
+                    if not retry:
+                        raise
+                else:
+                    if not retry or response.status_code not in (502, 503, 504):
+                        return response
+                    response.close()
+                time.sleep(0.3)
+
         def read(path, data=None):
             for _ in range(5):
-                if time.monotonic() >= deadline:
-                    raise QueryError("timeout")
                 for cookie in session.cookies:
                     if cookie.name == "old":
-                        cookie.value = "2012"  # 和 writer/live.py 一致，统一使用旧版列表。
-                with session.request("POST" if data else "GET", BASE + path, data=data,
-                                     allow_redirects=False, timeout=(4, 15)) as response:
+                        cookie.value = "2012"  # 使用旧版成绩列表。
+                with request(path, data) as response:
                     if response.status_code in (301, 302, 303) and "Location" in response.headers:
                         path = redirect_path(response.headers["Location"])
                         data = None
@@ -149,8 +167,15 @@ def best_score(read, essay):
         raise QueryError("layout")
     page = read(link)
     cells = re.findall(r"""<td\b[^>]*\bclass=["']v_cj["'][^>]*>(.*?)</td>""", page, re.I | re.S)
-    if not cells or (attempts and len(cells) < attempts):
+    if not cells:
         raise QueryError("layout")
+    # 已完成列表的提交次数可能大于历史表展示的版本数。仅接受完整的单页表格，
+    # 每个可见版本均须有分数栏，缺少的版本不补零。
+    if attempts and len(cells) < attempts:
+        versions = re.findall(r"""<td\b[^>]*\bclass=["']v_no["']""", page, re.I)
+        if (len(versions) != len(cells) or not re.search(r"</table>.*</html>", page, re.S | re.I)
+                or "pageno=" in page or "下一页" in page):
+            raise QueryError("layout")
     scores = [parse_score(re.sub(r"<[^>]+>", "", cell).strip()) for cell in cells]
     return max((s for s in [current, *scores] if s is not None), default=None)
 
