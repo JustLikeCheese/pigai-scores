@@ -1,0 +1,31 @@
+[Unit]
+Description=Hunan English writing score lookup
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pigai-scores
+StateDirectoryMode=0700
+LoadCredential=admin_token:/etc/pigai-scores/admin_token
+WorkingDirectory=/opt/pigai-scores
+ExecStart=/usr/bin/python3 -B -m gunicorn --bind 127.0.0.1:8791 --workers 1 --threads 8 --timeout 125 --graceful-timeout 115 --keep-alive 2 --worker-tmp-dir /tmp score_service:application
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+UMask=0077
+LimitCORE=0
+MemoryMax=320M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

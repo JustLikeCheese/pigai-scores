@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env*
+*.db*
+*.sqlite*
+*.log
+*.csv
+*.xlsx
+admin_token
+*.pem
+state/

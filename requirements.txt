@@ -1,0 +1,2 @@
+requests>=2.32.3,<3
+gunicorn>=23,<26; platform_system != "Windows"
