@@ -31,7 +31,7 @@
           <h1 id="title">每日打卡成绩</h1>
         </div>
         <div class="actions">
-          <button id="reset" type="button" hidden>清空</button>
+          <button id="cancel" type="button" hidden>取消查询</button>
         </div>
       </div>
       <form id="form" class="query" autocomplete="off">
@@ -54,7 +54,7 @@
       </div>
       <section class="month">
         <div class="row">
-          <h2>每日最高分</h2>
+          <h2>每日最高分 <span id="shown-suffix"></span></h2>
           <div class="controls">
             <button id="prev" type="button" aria-label="上一月"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg></button>
             <span id="month"></span>
@@ -65,8 +65,16 @@
         <div id="calendar"></div>
         <div class="legend"><span>已出分</span><span>待出分</span><span>无记录</span></div>
       </section>
+      <section id="device-results" hidden aria-labelledby="device-title">
+        <div class="row">
+          <h2 id="device-title">本机提交记录</h2>
+          <span id="device-hint" class="note"></span>
+        </div>
+        <div class="matrix" id="device-matrix" tabindex="0" aria-label="本机提交记录，可左右滑动查看每日最高分"></div>
+        <p id="device-warning" class="note" role="status" hidden>浏览器未能保存本机记录，关闭页面后可能无法恢复。</p>
+      </section>
     </section>
-    <section id="class" class="card board" hidden>
+    <section id="class" class="board" hidden>
       <div class="row">
         <h2>全班成绩表 <span id="count"></span></h2>
         <div class="actions">

@@ -1,5 +1,6 @@
 """pigai.cheese.ink 的独立 WSGI 服务。只做当次查询，与 AutoSign 账号库和定时任务无关。"""
 import hashlib
+import hmac
 import json
 import re
 import os
@@ -9,23 +10,55 @@ import sqlite3
 import threading
 import time
 from http.client import HTTPException
+from http.cookies import CookieError, SimpleCookie
 
 import score_board
 from scores import QueryError, history_events, login
 
 ORIGIN = os.environ.get("PIGAI_ORIGIN", "https://pigai.cheese.ink")
+SESSION_NAME = "__Host-pigai-admin"
+SESSION_LIFETIME = 400 * 86400
 
 
-def is_admin(environ):
+def admin_headers(environ):
+    """专属链接授权当前浏览器。返回 None 表示拒绝，空列表表示无需续期。"""
     credentials = os.environ.get("CREDENTIALS_DIRECTORY")
     if not credentials:
-        return False
+        return None
     try:
         token = (Path(credentials) / "admin_token").read_bytes().strip()
     except OSError:
-        return False
+        return None
+    if not re.fullmatch(rb"[a-zA-Z0-9_-]{16}", token):
+        return None
+
+    def sign(value):
+        return hmac.new(token, ("pigai-browser-v1:" + value).encode(), hashlib.sha256).hexdigest()
+
+    now = int(time.time())
     supplied = environ.get("HTTP_AUTHORIZATION", "").encode()
-    return bool(re.fullmatch(rb"[a-zA-Z0-9_-]{16}", token)) and secrets.compare_digest(supplied, b"Bearer " + token)
+    if supplied:
+        if not secrets.compare_digest(supplied, b"Bearer " + token):
+            return None
+    else:
+        try:
+            session = SimpleCookie(environ.get("HTTP_COOKIE", ""))[SESSION_NAME].value
+        except (CookieError, KeyError):
+            return None
+        match = re.fullmatch(r"(([0-9]{1,12})\.[0-9a-f]{32})\.([0-9a-f]{64})", session)
+        if not match or not secrets.compare_digest(match[3], sign(match[1])):
+            return None
+        age = now - int(match[2])
+        if not 0 <= age < SESSION_LIFETIME:
+            return None
+        if age < 86400:
+            return []
+
+    value = f"{now}.{secrets.token_hex(16)}"
+    flags = f"Path=/; Max-Age={SESSION_LIFETIME}; Secure; SameSite=Strict"
+    # view 只决定是否请求班级表，权限检查始终依赖 HttpOnly 的签名凭据。
+    return [("Set-Cookie", f"__Host-pigai-view=class; {flags}"),
+            ("Set-Cookie", f"{SESSION_NAME}={value}.{sign(value)}; HttpOnly; {flags}")]
 
 
 HEADERS = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
@@ -75,19 +108,28 @@ def stream(username, password, suffix):
             raise QueryError("rate")
         with login(username, password) as read:
             del username, password
+            score_board.mark_login(suffix, failed=False)
             yield encode({"type": "login"})
             records = {}
             for event in history_events(read):
                 for record in event.get("records", []):
                     records[record["date"]] = record
                 yield encode(event)
-        score_board.submit(member, name, list(records.values()))
+        score_board.submit(member, name, suffix, list(records.values()))
         yield encode({"type": "done"})
     except score_board.AlreadySubmitted:
         yield encode({"type": "error", "code": "duplicate"})
+    except score_board.StudentAlreadySubmitted:
+        yield encode({"type": "error", "code": "occupied"})
     except sqlite3.Error:
         yield encode({"type": "error", "code": "board"})
     except QueryError as exc:
+        if str(exc) == "login" and reserved is not None:
+            try:
+                score_board.mark_login(suffix, failed=True)
+            except sqlite3.Error:
+                # 记录状态失败时，学生仍需要看到真实的登录错误及找回入口。
+                pass
         yield encode({"type": "error", "code": str(exc)})
     except (OSError, HTTPException):
         yield encode({"type": "error", "code": "network"})
@@ -105,21 +147,24 @@ def application(environ, start_response):
         start_response(status, HEADERS + [("Content-Type", "application/json")])
         return [encode({"type": "error", "code": code})]
 
+    if environ.get("QUERY_STRING"):
+        return reject("400 Bad Request", "format")
     if environ.get("PATH_INFO") == "/api/class" and environ.get("REQUEST_METHOD") == "GET":
-        if not is_admin(environ):
+        grant = admin_headers(environ)
+        if grant is None:
             return reject("403 Forbidden", "denied")
         try:
             payload = encode({"students": score_board.roster()})
         except sqlite3.Error:
             return reject("503 Service Unavailable", "board")
         tag = '"' + hashlib.sha256(payload).hexdigest() + '"'
-        headers = HEADERS + [("ETag", tag), ("Content-Type", "application/json; charset=utf-8")]
+        headers = HEADERS + grant + [("ETag", tag), ("Content-Type", "application/json; charset=utf-8")]
         if environ.get("HTTP_IF_NONE_MATCH") == tag:
             start_response("304 Not Modified", headers)
             return []
         start_response("200 OK", headers)
         return [payload]
-    if environ.get("PATH_INFO") != "/api/scores" or environ.get("QUERY_STRING"):
+    if environ.get("PATH_INFO") != "/api/scores":
         return reject("404 Not Found", "path")
     if environ.get("REQUEST_METHOD") != "POST":
         return reject("405 Method Not Allowed", "method")
@@ -132,6 +177,8 @@ def application(environ, start_response):
         if not 0 < size <= 4096:
             return reject("400 Bad Request", "format")
         body = json.loads(environ["wsgi.input"].read(size).decode("utf-8"))
+        if not isinstance(body, dict) or set(body) != {"username", "password", "suffix"}:
+            return reject("400 Bad Request", "format")
         username, password = body["username"], body["password"]
         if not all(isinstance(v, str) and v.isprintable() and v.strip() for v in (username, password)):
             return reject("400 Bad Request", "format")

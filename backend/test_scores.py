@@ -2,10 +2,12 @@
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -84,6 +86,8 @@ class HistoryTest(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(output))
         self.assertNotIn(AUTH["username"], str(output))
         self.assertNotIn("同学甲", str(output))
+        self.assertNotIn("1003", str(output))
+        self.assertNotIn("student_id", str(output))
 
     def test_visible_versions_and_truncation(self):
         html = ('<table><tr><td class="v_no">3</td><td class="v_cj">72</td></tr>'
@@ -172,12 +176,12 @@ class HistoryTest(unittest.TestCase):
             self.assertEqual(query()[1][0]["code"], "busy")
             first.close()
             self.assertEqual(query()[1][-1]["type"], "done")
-            self.assertFalse(score_board.roster())
+            self.assertFalse(any(s["records"] for s in score_board.roster()))
             member, name = score_board.identify(AUTH["username"], "03")
             data = [{"date": "2026-11-13", "score": 87}]
-            score_board.submit(member, name, data)
+            score_board.submit(member, name, "03", data)
             with self.assertRaises(score_board.AlreadySubmitted):
-                score_board.submit(member, "同学乙", data)
+                score_board.submit(member, "同学乙", "04", data)
             self.assertEqual(query()[1], [{"type": "error", "code": "duplicate"}])
             self.assertEqual(login.call_count, 2)
             self.assertEqual(score_board.roster()[0]["name"], "同学甲")
@@ -185,6 +189,31 @@ class HistoryTest(unittest.TestCase):
     def test_throttle(self):
         with patch("score_service.time.monotonic", side_effect=[1, 2, 3, 4, 62]):
             self.assertEqual([api.allow_login("u") for _ in range(5)], [True, True, True, False, True])
+
+    def test_remember_admin_and_revoke_after_link_rotation(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CREDENTIALS_DIRECTORY=folder):
+            key = api.secrets.token_urlsafe(12)
+            path = os.path.join(folder, "admin_token")
+            with open(path, "w") as f:
+                f.write(key)
+            get = {"REQUEST_METHOD": "GET", "PATH_INFO": "/api/class"}
+            self.assertEqual(query(**get, HTTP_COOKIE="__Host-pigai-view=class")[0][0], "403 Forbidden")
+            with patch("score_service.time.time", return_value=123456):
+                (_, headers), _ = query(**get, HTTP_AUTHORIZATION="Bearer " + key)
+                grant = headers["Set-Cookie"]
+                for flag in ("Secure", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age="):
+                    self.assertIn(flag, grant)
+                self.assertNotIn(key, grant)
+                get["HTTP_COOKIE"] = grant.split(";")[0]
+                self.assertEqual(query(**get)[0][0], "200 OK")
+            with patch("score_service.time.time", return_value=123456 + 86400):
+                self.assertIn("Set-Cookie", query(**get)[0][1])
+            with patch("score_service.time.time", return_value=123456 + api.SESSION_LIFETIME):
+                self.assertEqual(query(**get)[0][0], "403 Forbidden")
+            with open(path, "w") as f:
+                f.write(api.secrets.token_urlsafe(12))
+            with patch("score_service.time.time", return_value=123457):
+                self.assertEqual(query(**get)[0][0], "403 Forbidden")
 
     def test_admin_only_and_first_submission(self):
         auth = AUTH
@@ -205,14 +234,106 @@ class HistoryTest(unittest.TestCase):
             get["HTTP_AUTHORIZATION"] = "Bearer " + key
             (_, headers), result = query(**get)
             students = result[0]["students"]
-            self.assertEqual(len(students), 1)
-            self.assertEqual(set(students[0]), {"name", "updated", "records"})
+            self.assertEqual(len(students), 2)
+            self.assertEqual(set(students[0]), {"student_id", "name", "updated", "records", "login_failed"})
+            self.assertEqual(students[0]["student_id"], "1003")
             self.assertEqual(students[0]["name"], "同学甲")
             self.assertEqual(students[0]["records"], [{"date": "2026-12-01", "score": 82}])
+            self.assertEqual(students[1]["records"], [])
+            self.assertIsNone(students[1]["updated"])
             self.assertEqual(query(**get, HTTP_IF_NONE_MATCH=headers["ETag"])[0][0], "304 Not Modified")
             with patch("score_service.history_events", side_effect=scores.QueryError("layout")):
-                self.assertEqual(query(dict(auth, username="13000000001"))[1][-1]["code"], "layout")
+                self.assertEqual(query(dict(auth, username="13000000001"))[1][-1]["code"], "occupied")
+                self.assertEqual(query(dict(auth, username="13000000001", suffix="04"))[1][-1]["code"], "layout")
             self.assertEqual(score_board.roster(), students)
+
+    def test_append_only_and_restorable_snapshot(self):
+        record = [{"date": "2026-12-01", "score": 87}]
+        member, name = score_board.identify(AUTH["username"], "03")
+        score_board.submit(member, name, "03", record)
+        with self.assertRaises(score_board.StudentAlreadySubmitted):
+            score_board.submit(b"other", name, "03", record)
+        for mode in ("read", "status", "submit"):
+            with score_board.database(mode) as db:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.execute("UPDATE students SET updated=updated WHERE member=?", (member,))
+                with self.assertRaises(sqlite3.DatabaseError):
+                    db.execute("DELETE FROM students WHERE member=?", (member,))
+        snapshots = list(Path(score_board.DATABASE).parent.glob("snapshots/*.sqlite3"))
+        self.assertEqual(len(snapshots), 1)
+        with closing(sqlite3.connect(snapshots[0].as_uri() + "?mode=ro", uri=True)) as restored:
+            self.assertEqual(restored.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(json.loads(restored.execute("SELECT records FROM students").fetchone()[0]), record)
+            self.assertEqual(restored.execute("SELECT count(*) FROM classmates").fetchone()[0], 2)
+        self.assertEqual(score_board.roster()[0]["records"], record)
+
+    @patch("score_service.login")
+    def test_only_expected_fields_and_methods(self, login):
+        for field in ("records", "score", "name", "student_id", "updated", "login_failed"):
+            self.assertEqual(query({**AUTH, field: "extra"})[0][0], "400 Bad Request")
+        for endpoint in ("/api/scores", "/api/class"):
+            for method in ("PUT", "PATCH", "DELETE"):
+                self.assertTrue(query(PATH_INFO=endpoint, REQUEST_METHOD=method)[0][0].startswith("4"))
+        login.assert_not_called()
+
+    def test_write_failure_never_confirms_submission(self):
+        events = [{"type": "records", "records": [{"date": "2026-12-01", "score": 80}]}]
+        with patch("score_service.login", return_value=nullcontext(None)), \
+                patch("score_service.history_events", return_value=events), \
+                patch("score_board.submit", side_effect=sqlite3.DatabaseError):
+            output = query()[1]
+        self.assertNotIn("done", [item["type"] for item in output])
+        self.assertEqual(output[-1]["code"], "board")
+        self.assertTrue(all(not row["records"] for row in score_board.roster()))
+
+    def test_forgotten_password_leaves_blank_and_allows_retry(self):
+        initial = score_board.roster()
+        with patch("score_service.login", side_effect=scores.QueryError("login")):
+            self.assertEqual(query()[1], [{"type": "error", "code": "login"}])
+        self.assertEqual(score_board.roster(), [dict(initial[0], login_failed=True), initial[1]])
+        with score_board.database() as db:
+            self.assertEqual(db.execute("SELECT * FROM login_failures").fetchall(), [("03",)])
+        record = {"date": "2026-12-01", "score": 0}
+        with patch("score_service.login", return_value=nullcontext(None)), \
+                patch("score_service.history_events", return_value=[{"type": "records", "records": [record]}]):
+            self.assertEqual(query()[1][-1]["type"], "done")
+        self.assertEqual(score_board.roster()[0]["records"], [record])
+        self.assertFalse(score_board.roster()[0]["login_failed"])
+        with patch("score_service.login", side_effect=scores.QueryError("login")):
+            query(dict(AUTH, username="13000000001"))
+        self.assertFalse(score_board.roster()[0]["login_failed"])
+        self.assertEqual(score_board.roster()[0]["records"], [record])
+
+    def test_only_login_failure_marks_yellow(self):
+        with patch("score_service.login", side_effect=scores.QueryError("network")):
+            query()
+        self.assertFalse(any(s["login_failed"] for s in score_board.roster()))
+        score_board.mark_login("03", failed=True)
+        with patch("score_service.login", return_value=nullcontext(None)), \
+                patch("score_service.history_events", return_value=[]):
+            self.assertEqual(query()[1][-1]["type"], "done")
+        self.assertFalse(any(s["login_failed"] for s in score_board.roster()))
+
+    def test_class_order_leading_zeros_and_same_name(self):
+        with patch.object(score_board, "DATABASE", score_board.DATABASE + ".other"):
+            score_board.import_class([("000000000005", "同学甲"), ("000000000002", "同学甲")])
+            record = [{"date": "2026-12-01", "score": 0}]
+            score_board.submit(b"test", "同学甲", "05", record)
+            rows = score_board.roster()
+            self.assertEqual([r["student_id"] for r in rows], ["000000000002", "000000000005"])
+            self.assertEqual([r["records"] for r in rows], [[], record])
+
+    def test_existing_scores_migrate_once(self):
+        record = [{"date": "2026-12-01", "score": 88}]
+        with closing(sqlite3.connect(score_board.DATABASE)) as db, db:
+            db.execute("DROP TABLE students")
+            db.execute("CREATE TABLE students (member BLOB PRIMARY KEY, name TEXT, records TEXT, updated INTEGER)")
+            db.execute("INSERT INTO students VALUES (?, ?, ?, ?)", (b"existing", "同学乙", json.dumps(record), 123))
+        for _ in range(2):
+            rows = score_board.roster()
+            self.assertEqual(rows[0]["records"], [])
+            self.assertEqual(rows[1], {"student_id": "1004", "name": "同学乙", "records": record,
+                                       "updated": 123, "login_failed": False})
 
 
 if __name__ == "__main__":
